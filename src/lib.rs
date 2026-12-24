@@ -1849,6 +1849,19 @@ impl Hooks for Jei {
         }
     }
 
+    /// Ask the engine to send every registered recipe type to this Horizon
+    /// client (data packs merged, load conditions held), so a server's custom
+    /// data-pack recipes and `/reload` changes reach the recipe viewer too.
+    fn datapack_sync(&self, host: &mut dyn mod_api::ServerHost, event: &mut mod_api::DatapackSyncEvent<'_>) {
+        let kinds = host.recipe_types();
+        for kind in kinds.iter() {
+            if kind.contains(':') && !event.recipe_types.contains(kind) {
+                event.recipe_types.push(kind.clone());
+            }
+        }
+        let _ = event.player;
+    }
+
     /// The server sent new recipes: the index is stale.
     fn recipes_received(&self, _: &mut dyn ClientHost, _: &mut RecipesReceivedEvent<'_>) {
         self.state.lock().unwrap().reset_index();
