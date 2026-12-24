@@ -1,0 +1,16 @@
+id = "jei"
+name = "JEI 物品管理器"
+version = "0.8.3"
+description = "JEI-style item manager for Horizon: every item in a panel beside the container screens, with search, recipes and uses, a recipe page of its own and creative give. Shows vanilla and mod recipe types, including Farmer's Delight's cooking pot and cutting board when the game exposes them, and picks up kinds other mods declare or that jei-recipe-kinds.txt names. Draws its own panel in creative mode and after the first touch, so a creative screen and a finger can browse recipes too."
+authors = ["JEI port for Horizon"]
+license = "MIT"
+credits = "Original Just Enough Items by mezz; ported to Horizon."
+homepage = "https://github.com/mezz/JustEnoughItems"
+api = "0.2"
+side = "client"
+capabilities = ["registries"]
+wasm_memory_mib = 256
+
+[wasm]
+sha512 = "821c71dfb42eb36aea97c7a6cdf0266bd3e35fbcf888d4d313e8c638585fb1b3a8aaf6baa9418fa6e514715a754e7b4617ffc1ef4178e75efd44c3abceb4a711"
+toolchain = "1.99.1 58cf8f9c35b355199727627d07ae34a4e2846d67"

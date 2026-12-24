@@ -1,0 +1,17 @@
+[package]
+name = "jei"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+horizon-mod-api = { path = "../horizon/crates/horizon-mod-api" }
+serde_json = "1"
+log = "0.4"
+
+[package.metadata.horizon]
+# The build this mod is made for: the Horizon snapshot NCLR vendors (69ab572).
+sdk = "2da1c007d805b4090fc10812762944a3d1a59667"
+
+# A mod is its own project, not a member of the game's workspace.
+[workspace]
