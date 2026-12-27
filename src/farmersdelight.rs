@@ -886,7 +886,10 @@ fn cooking_entries(lookup: &Lookup) -> Vec<Entry> {
             output: Some(output),
             output_id: recipe.result.to_owned(),
             time: Some(recipe.time),
-        });
+        
+            info: Vec::new(),
+            title: String::new(),
+});
     }
     entries
 }
@@ -912,7 +915,10 @@ fn cutting_entries(lookup: &Lookup) -> Vec<Entry> {
                 output: Some(output),
                 output_id: (*result).to_owned(),
                 time: None,
-            });
+            
+                info: Vec::new(),
+                title: String::new(),
+});
         }
     }
     entries

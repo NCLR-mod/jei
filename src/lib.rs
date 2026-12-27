@@ -11,22 +11,27 @@
 //! draws over the open screen from `screen_render_post`.
 use index::{Cells, Entry, Lookup};
 use mod_api::{
-    ClientHost, ClientTickPreEvent, ConfigPath, DragKind, Flow, Hooks, HostSide, ItemKey,
+    ClientHost, ClientPacketBodyEvent, ClientTickPreEvent, Command, CommandEvent, ConfigPath,
+    DrawContext, DragKind, Flow, Hooks, HostSide, ItemKey,
     ItemStack, ItemTooltipEvent, KeyRegistration, MenuClick, MenuSlotKind, MouseButton, PanelEvent,
     PanelEventEvent, PanelStyle, RecipeBookCategoriesEvent, RecipesReceivedEvent, Registrar,
-    RegistrationContext, ScreenCharTypedPreEvent, ScreenClosingEvent, ScreenInitPostEvent,
+    RegisterClientCommandsEvent, RegistrationContext, ScreenCharTypedPreEvent, ScreenClosingEvent, ScreenInitPostEvent,
     ScreenKeyPressedPreEvent, ScreenMouseButtonPressedPreEvent, ScreenMouseButtonReleasedPreEvent,
     ScreenMouseDraggedPreEvent, ScreenMouseScrolledPreEvent, ScreenRenderPostEvent, SettingSpec,
-    Stack, Text, TouchInputEvent,
+    Stack, Text, TooltipElement, TouchInputEvent,
 };
 use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 mod brewing;
 mod farmersdelight;
 mod index;
+mod config_gui;
+mod addons;
 mod i18n;
+mod server_recipes;
+mod transfer;
 mod index_data;
 mod pinyin;
 mod pinyin_data;
@@ -91,6 +96,12 @@ enum Pending {
     Fill(String, bool),
     /// Push a chosen completion into the engine-owned search box.
     Search(String),
+    /// Open the native mod screen to show the recipe page.
+    OpenScreen,
+    /// Close the native mod screen and return to the covered container screen.
+    CloseScreen,
+    /// Show an addon page (JER resource / JEA advancement / mod category).
+    ShowAddon(String),
 }
 
 /// One step of the lookup history.
@@ -155,6 +166,12 @@ struct State {
     hidden_cells: HashSet<(String, usize)>,
     /// Whether clicks hide slots instead of browsing.
     editing: bool,
+    /// Ctrl+O hides the item list / bookmark columns, like upstream JEI.
+    overlay_hidden: bool,
+    /// Item id dragged from a menu slot towards the JEI panel (cheat delete).
+    drag_item: Option<String>,
+    /// The addon page currently shown, by entry id.
+    addon: Option<String>,
     /// Whether the state file was read this session.
     loaded: bool,
     /// Recipe kinds beyond vanilla: Farmer's Delight's, this mod's kinds file
@@ -482,6 +499,18 @@ impl State {
             let entries = crate::brewing::entries(host, &self.lookup);
             if !entries.is_empty() {
                 self.all.push(("minecraft:brewing".to_owned(), entries));
+            }
+        }
+        // Addon categories: other mods' registered pages, JER resource pages
+        // and JEA advancement pages, all built through the same Entry shape.
+        for (kind, list) in addons::build(host, &self.lookup) {
+            if list.is_empty() { continue; }
+            if let Some((_, existing)) = self.all.iter_mut().find(|(name, _)| *name == kind) {
+                for entry in list {
+                    if !existing.iter().any(|e| e.id == entry.id) { existing.push(entry); }
+                }
+            } else {
+                self.all.push((kind, list));
             }
         }
         self.all.sort_by(|a, b| a.0.cmp(&b.0));
@@ -845,7 +874,10 @@ fn entry_of_line(line: &str, lookup: &Lookup) -> Option<(String, Entry)> {
             output,
             output_id,
             time,
-        },
+        
+            info: Vec::new(),
+            title: String::new(),
+},
     ))
 }
 
@@ -856,6 +888,10 @@ pub struct Jei {
     panel: Mutex<Vec<ItemStack>>,
     /// Those items' ids, in the same order, for the search field.
     ids: Mutex<Vec<String>>,
+    /// Addon category rows appended to the self-drawn palette.
+    virtuals: Mutex<Vec<addons::VirtualItem>>,
+    /// Generation of the addon table the palette last published.
+    shown_addon_gen: AtomicU64,
     /// Their display names, in the same order, so a search can match what the
     /// player reads as well as the registry id.
     names: Mutex<Vec<String>>,
@@ -904,9 +940,11 @@ impl Jei {
             return;
         }
         let revision = self.revision.load(Ordering::Relaxed);
+        let addon_gen = addons::generation();
         if self.styled.load(Ordering::Relaxed)
             && self.shown_revision.load(Ordering::Relaxed) == revision
             && self.published.load(Ordering::Relaxed) == keys.len()
+            && self.shown_addon_gen.load(Ordering::Relaxed) == addon_gen
         {
             return;
         }
@@ -942,9 +980,18 @@ impl Jei {
         }
         let visible = std::mem::take(&mut job.visible);
         *self.panel.lock().unwrap() = visible.iter().map(|(key, _)| ItemStack::of(*key)).collect();
-        *self.ids.lock().unwrap() = visible.iter().map(|(_, id)| id.clone()).collect();
-        let names = std::mem::take(&mut job.names);
-        *self.lower_ids.lock().unwrap() = visible.iter().map(|(_, id)| id.to_lowercase()).collect();
+        let mut ids: Vec<String> = visible.iter().map(|(_, id)| id.clone()).collect();
+        let mut names = std::mem::take(&mut job.names);
+        // Addon pages (JER resources, JEA advancements, other mods' categories)
+        // join the palette's search index; their ids sit past the real items.
+        let virtuals = addons::virtual_items(&self.state.lock().unwrap().lookup);
+        for item in &virtuals {
+            ids.push(item.entry_id.clone());
+            names.push(item.name.clone());
+        }
+        *self.virtuals.lock().unwrap() = virtuals;
+        *self.ids.lock().unwrap() = ids.clone();
+        *self.lower_ids.lock().unwrap() = ids.iter().map(|id| id.to_lowercase()).collect();
         *self.lower_names.lock().unwrap() = names.iter().map(|name| name.to_lowercase()).collect();
         *self.names.lock().unwrap() = names;
         self.query_cache.lock().unwrap().clear();
@@ -973,6 +1020,7 @@ impl Jei {
             },
         );
         self.published.store(job.keys.len(), Ordering::Relaxed);
+        self.shown_addon_gen.store(addon_gen, Ordering::Relaxed);
         self.shown_revision.store(revision, Ordering::Relaxed);
         self.styled.store(true, Ordering::Relaxed);
     }
@@ -1007,12 +1055,24 @@ impl Jei {
             ids.iter()
                 .enumerate()
                 .filter(|(index, id)| {
-                    let (Some(name), Some(lower_id), Some(lower_name), Some(item_key)) = (
+                    let (Some(name), Some(lower_id), Some(lower_name)) = (
                         names.get(*index),
                         lower_ids.get(*index),
                         lower_names.get(*index),
-                        panel.get(*index).map(|stack| stack.item()),
                     ) else {
+                        return false;
+                    };
+                    // Addon rows (JEA advancements, JER resources, mod pages)
+                    // have no ItemKey; match their title and info text directly.
+                    if *index >= panel.len() {
+                        return tokens.iter().all(|token| {
+                            if token.field == crate::search::Field::Tag { return true; }
+                            let needle = token.text.to_lowercase();
+                            let hit = lower_id.contains(&needle) || lower_name.contains(&needle);
+                            if token.negated { !hit } else { hit }
+                        });
+                    }
+                    let Some(item_key) = panel.get(*index).map(|stack| stack.item()) else {
                         return false;
                     };
                     crate::search::matches(
@@ -1061,6 +1121,7 @@ impl Jei {
                 }
             }
         }
+        server_recipes::load_bookmarks_ini(host, &mut state.bookmarks);
         let Ok(path) = ConfigPath::try_from(STATE_FILE.to_owned()) else {
             return;
         };
@@ -1122,6 +1183,7 @@ impl Jei {
             text.push_str(&format!("cell\t{recipe}\t{cell}\n"));
         }
         text.push_str(&format!("offset\t{}\t{}\n", state.offset[0], state.offset[1]));
+        server_recipes::save_bookmarks_ini(host, &state.bookmarks);
         drop(state);
         if let Ok(path) = ConfigPath::try_from(STATE_FILE.to_owned()) {
             let _ = host.data_files().write(&path, text.as_bytes());
@@ -1213,7 +1275,7 @@ impl Jei {
 
     /// A press at `at`: the bookmark column, the mod's own palette, or the
     /// recipe page's tab, history, page, slot, "+", edit toggle and back.
-    fn click_at(&self, host: &dyn ClientHost, at: [f32; 2], button: u8, shift: bool) -> Flow {
+    fn click_at(&self, host: &dyn ClientHost, at: [f32; 2], button: u8, shift: bool, ctrl: bool) -> Flow {
         let mut state = self.state.lock().unwrap();
         // A touch that outlived its screen must not click into a page that is
         // no longer shown.
@@ -1298,11 +1360,54 @@ impl Jei {
                         return Flow::Cancel;
                     }
                     if let Some(cell) = ui::palette_at(&palette, at)
+                        && let Some(index) = indices.get(cell).copied()
+                        && index >= items.len()
+                        && let Some(virtual_item) = self.virtuals.lock().unwrap().get(index - items.len()).cloned()
+                    {
+                        state.pending.push(Pending::OpenScreen);
+                        state.pending.push(Pending::ShowAddon(virtual_item.entry_id));
+                        return Flow::Cancel;
+                    }
+                    if let Some(cell) = ui::palette_at(&palette, at)
                         && let Some(stack) = indices
                             .get(cell)
                             .and_then(|index| items.get(*index))
                             .cloned()
                     {
+                        if ctrl {
+                            // Upstream JEI edit-mode chords: Ctrl+click hides
+                            // one item, Ctrl+right-click its variants, and
+                            // Ctrl+Shift+click the whole mod's items.
+                            let id = stack.item().id(host).to_owned();
+                            if shift {
+                                let ns = id.split_once(':').map_or("", |(n, _)| n).to_owned();
+                                let prefix = format!("{ns}:");
+                                let keys: Vec<String> = state
+                                    .lookup
+                                    .ids()
+                                    .filter(|k| k.starts_with(&prefix))
+                                    .cloned()
+                                    .collect();
+                                for key in keys {
+                                    state.hidden.insert(key);
+                                }
+                            } else if button == 1 {
+                                let prefix = id.rsplit_once('_').map_or(id.as_str(), |(p, _)| p);
+                                let keys: Vec<String> = state
+                                    .lookup
+                                    .ids()
+                                    .filter(|k| k.starts_with(prefix))
+                                    .cloned()
+                                    .collect();
+                                for key in keys {
+                                    state.hidden.insert(key);
+                                }
+                            } else {
+                                state.hidden.insert(id);
+                            }
+                            state.pending.push(Pending::Save);
+                            return Flow::Cancel;
+                        }
                         let mode = if button == 1 {
                             Mode::Uses
                         } else {
@@ -1310,6 +1415,7 @@ impl Jei {
                         };
                         state.creative = state.creative_screen;
                         drop(items);
+                        state.pending.push(Pending::OpenScreen);
                         state.pending.push(Pending::Show(stack, mode));
                     }
                     return Flow::Cancel;
@@ -1558,6 +1664,187 @@ impl Jei {
     /// packet the server disagrees with makes it close the screen, and a
     /// closed screen takes the page with it, which is why a refused transfer
     /// used to leave the panel unable to show anything until a restart.
+    /// Draws a stack's real engine tooltip inside JEI's own panels, so other
+    /// mods' `item_tooltip` callbacks (AppleSkin's food rows, etc.) show up
+    /// here exactly as in the inventory. AppleSkin's two empty icon-row markers
+    /// are filled with character bars because the engine's `render_tooltip_pre`
+    /// sprite pass only runs on native tooltips.
+    fn draw_stack_tooltip(
+        host: &dyn ClientHost,
+        draw: &mut dyn DrawContext,
+        stack: &ItemStack,
+        at: [f32; 2],
+    ) {
+        let Some(elements) = mod_api::ItemResource::of(stack).tooltip(host, false, false) else {
+            ui::tooltip(draw, &host.hover_name(stack), at);
+            return;
+        };
+        let mut lines: Vec<Text> = Vec::new();
+        let mut hunger_marker = None;
+        let mut sat_marker = None;
+        for element in elements {
+            match element {
+                TooltipElement::Text(text, color) => {
+                    if color == 0xFF00FF01 {
+                        hunger_marker = Some(lines.len());
+                        lines.push(Text::literal(""));
+                    } else if color == 0xFF00FF02 {
+                        sat_marker = Some(lines.len());
+                        lines.push(Text::literal(""));
+                    } else {
+                        lines.push(text);
+                    }
+                }
+                TooltipElement::Image(_) => {}
+            }
+        }
+        if hunger_marker.is_some() || sat_marker.is_some() {
+            if let Some((nutrition, saturation, rotten)) = Self::hover_food_values(host, stack) {
+                let bar = |amount: f32| -> String {
+                    let icons = (amount / 2.0).ceil().max(0.0) as i32;
+                    if icons > 10 { return format!("x{icons}"); }
+                    (0..icons)
+                        .map(|i| if amount >= (i as f32 + 1.0) * 2.0 { "▰" } else { "▱" })
+                        .collect()
+                };
+                if let Some(index) = hunger_marker {
+                    lines[index] = Text::literal(if rotten {
+                        format!("饥饿 {}（腐坏）", bar(nutrition as f32))
+                    } else {
+                        format!("饥饿 {}", bar(nutrition as f32))
+                    });
+                }
+                if let Some(index) = sat_marker {
+                    lines[index] = Text::literal(format!("饱和 {}", bar(saturation)));
+                }
+            }
+        }
+        let _ = draw.gui_tooltip(&lines, at);
+    }
+
+    /// Reads a food stack's values through the same `appleskin:food_values`
+    /// event AppleSkin uses, so JEI's sidebar preview matches its HUD.
+    fn hover_food_values(host: &dyn ClientHost, stack: &ItemStack) -> Option<(i32, f32, bool)> {
+        let comp = host.item_default_component(stack.item(), "minecraft:food")?;
+        let tag_number = |tag: &mod_api::Tag| -> Option<f32> {
+            Some(match tag {
+                mod_api::Tag::Byte(v) => *v as f32,
+                mod_api::Tag::Short(v) => *v as f32,
+                mod_api::Tag::Int(v) => *v as f32,
+                mod_api::Tag::Long(v) => *v as f32,
+                mod_api::Tag::Double(v) => f64::from_bits(*v) as f32,
+                mod_api::Tag::Float(v) => f32::from_bits(*v),
+                _ => return None,
+            })
+        };
+        let mod_api::Tag::Compound(map) = comp else { return None };
+        let nutrition = tag_number(map.get(&"nutrition".into())?)? as i32;
+        let saturation = tag_number(map.get(&"saturation".into())?)?;
+        let mut values = (nutrition, nutrition as f32 * saturation * 2.0, false);
+        let payload = format!(
+            r#"{{"nutrition":{},"saturation_increment":{},"rotten":false}}"#,
+            values.0, values.1
+        );
+        let response = host.emit_mod_event("appleskin:food_values", &payload);
+        if response.contains("\"cancel\":true") { return None; }
+        for key in ["nutrition", "saturation_increment"] {
+            let needle = format!("\"{key}\":");
+            if let Some(pos) = response.find(&needle) {
+                let rest = &response[pos + needle.len()..];
+                let end = rest.find(|c: char| !(c.is_ascii_digit() || c == '.' || c == '-' || c == 'e')).unwrap_or(rest.len());
+                if let Ok(number) = rest[..end].parse::<f32>() {
+                    if key == "nutrition" { values.0 = number.round().max(0.0) as i32; }
+                    else { values.1 = number.max(0.0); }
+                }
+            }
+        }
+        values.2 = response.contains("\"rotten\":true");
+        Some(values)
+    }
+
+    /// Client-side `/jei` command family.
+    fn run_command(&self, host: &mut dyn ClientHost, line: &str) -> bool {
+        let Some(rest) = line.trim().strip_prefix('/') else { return false };
+        let mut parts = rest.splitn(4, ' ');
+        let Some(root) = parts.next() else { return false };
+        if !root.eq_ignore_ascii_case("jei") {
+            return false;
+        }
+        let mode = parts.next().unwrap_or("help").to_ascii_lowercase();
+        let arg1 = parts.next().unwrap_or("").trim();
+        let arg2 = parts.next().unwrap_or("").trim();
+        let say = |host: &mut dyn ClientHost, line: String| {
+            let _ = host.chat_line(Text::literal(format!("[JEI] {line}")));
+        };
+        match mode.as_str() {
+            "help" | "" => say(host, "/jei config | toggle | overlay | search <text> | bookmark [id] | recipe <id> | uses <id> | set <key> <value> | addons | reload | status".into()),
+            "config" | "gui" => {
+                let _ = server_recipes::open_config(host);
+            }
+            "toggle" | "overlay" => {
+                let hidden = !self.state.lock().unwrap().overlay_hidden;
+                self.state.lock().unwrap().overlay_hidden = hidden;
+                say(host, format!("item list overlay: {}", if hidden { "hidden" } else { "shown" }));
+            }
+            "search" => {
+                let text = rest.splitn(2, ' ').nth(1).unwrap_or("").trim().to_owned();
+                self.state.lock().unwrap().search = text.clone();
+                let _ = host.panel_search(ID, &text);
+            }
+            "bookmark" => {
+                let mut state = self.state.lock().unwrap();
+                let id = if arg1.is_empty() { state.target_id.clone() } else { arg1.to_owned() };
+                if id.is_empty() {
+                    say(host, "no item selected".into());
+                    return true;
+                }
+                state.toggle_bookmark(&id);
+                state.pending.push(Pending::Save);
+                say(host, format!("bookmarks: {}", state.bookmarks.len()));
+            }
+            "recipe" | "uses" => {
+                let id = if arg1.is_empty() { self.state.lock().unwrap().target_id.clone() } else { arg1.to_owned() };
+                if id.is_empty() {
+                    say(host, "usage: /jei recipe <item_id>".into());
+                    return true;
+                }
+                let mode = if mode == "uses" { Mode::Uses } else { Mode::Recipes };
+                self.state.lock().unwrap().pending.push(Pending::ShowId(id, mode));
+            }
+            "set" => {
+                if arg1.is_empty() || arg2.is_empty() {
+                    say(host, "usage: /jei set <key> <value>".into());
+                    return true;
+                }
+                host.set_setting(ID, arg1, arg2);
+                say(host, format!("{arg1} = {arg2}"));
+            }
+            "addons" => {
+                let st = addons::state().lock().unwrap_or_else(|e| e.into_inner());
+                let categories: Vec<String> = st.categories.keys().cloned().collect();
+                say(host, format!("categories={} [{}]", categories.len(), categories.join(", ")));
+                say(host, format!("advancements={}, jer_pages={}", st.advancements.len(),
+                    st.entries.get("jer:ores").map_or(0, Vec::len)
+                    + st.entries.get("jer:mob_drops").map_or(0, Vec::len)));
+            }
+            "reload" => {
+                addons::load_files(host);
+                addons::register_host_categories(host);
+                let mut state = self.state.lock().unwrap();
+                state.reset_index();
+                state.start_build(host);
+                say(host, "addon categories and recipe index reloading".into());
+            }
+            "status" => {
+                let (kinds, serializers, bookmarks) = server_recipes::stats();
+                let entries = self.state.lock().unwrap().all.len();
+                say(host, format!("kinds={kinds}, serializers={serializers}, recipe_groups={entries}, bookmarks={bookmarks}"));
+            }
+            _ => say(host, format!("unknown subcommand: {mode}")),
+        }
+        true
+    }
+
     fn fill_recipe(&self, host: &mut dyn ClientHost, id: &str, all: bool) {
         // The state lock is never held across a host call. This wasm runtime
         // panics on a recursive lock rather than blocking, and a panicking mod
@@ -1570,7 +1857,20 @@ impl Jei {
         let Some(entry) = entry else {
             return;
         };
-        let outcome = self.fill_grid(host, &entry, all);
+        // The engine's native viewer transfer goes through the server's
+        // `menu_transfer` handler, so it also covers modded machines and
+        // Shift batches. Fall back to slot-click transfers on older paths.
+        let outcome = if !entry.id.is_empty() {
+            host.transfer_recipe_id(&entry.id, all);
+            FillOutcome::Done
+        } else {
+            match transfer::transfer(host, &entry, all) {
+                transfer::Outcome::NoTarget => self.fill_grid(host, &entry, all),
+                transfer::Outcome::Done => FillOutcome::Done,
+                transfer::Outcome::Missing => FillOutcome::Missing,
+                transfer::Outcome::Refused => FillOutcome::Refused,
+            }
+        };
         let said = match outcome {
             FillOutcome::Done if all => "已合成一次",
             FillOutcome::Done => "已放入合成格",
@@ -1780,6 +2080,22 @@ impl Hooks for Jei {
             KeyRegistration::new(PAUSE_CYCLING, "key.keyboard.left_shift")
                 .label("key.jei.controls.pause_cycling"),
         );
+        registrar.register_key_mapping(
+            KeyRegistration::new("bookmark", "key.keyboard.a")
+                .label("key.jei.controls.bookmark"),
+        );
+        registrar.register_key_mapping(
+            KeyRegistration::new("toggle_overlay", "key.keyboard.o")
+                .label("key.jei.controls.toggle_overlay"),
+        );
+        registrar.register_key_mapping(
+            KeyRegistration::new("focus_search", "key.keyboard.f")
+                .label("key.jei.controls.focus_search"),
+        );
+        registrar.register_key_mapping(
+            KeyRegistration::new("edit_mode", "key.keyboard.e")
+                .label("key.jei.controls.edit_mode"),
+        );
     }
 
     /// The item table and the recipes arrive after the first tick of a session:
@@ -1792,6 +2108,22 @@ impl Hooks for Jei {
             self.styled.store(false, Ordering::Relaxed);
             self.state.lock().unwrap().clear();
             return;
+        }
+        for action in config_gui::take_actions() {
+            match action {
+                config_gui::Action::Close => {
+                    host.mod_screen_close(config_gui::SCREEN_ID);
+                    config_gui::set_active(false);
+                }
+                config_gui::Action::Bind(id, key) => {
+                    let _ = host.set_keybind(config_gui::SCREEN_ID, &id, &key, 0);
+                }
+            }
+        }
+        if server_recipes::take_dirty() {
+            let mut state = self.state.lock().unwrap();
+            state.reset_index();
+            state.start_build(host);
         }
         self.load(host);
         self.publish_step(host);
@@ -1842,6 +2174,30 @@ impl Hooks for Jei {
                 Pending::Ghost(id) => self.ghost_fill(host, &id),
                 Pending::Fill(id, all) => self.fill_recipe(host, &id, all),
                 Pending::Search(text) => { let _ = host.panel_search(ID, &text); }
+                Pending::OpenScreen => {
+                    config_gui::set_active(false);
+                    let opened = host.mod_screen_open_over_menu(ID) || host.mod_screen_open(ID);
+                    if opened {
+                        self.state.lock().unwrap().open = true;
+                    }
+                }
+                Pending::CloseScreen => {
+                    host.mod_screen_close(ID);
+                    config_gui::set_active(false);
+                    let mut state = self.state.lock().unwrap();
+                    state.open = false;
+                    state.addon = None;
+                }
+                Pending::ShowAddon(id) => {
+                    config_gui::set_active(false);
+                    let opened = host.mod_screen_open_over_menu(ID) || host.mod_screen_open(ID);
+                    let mut state = self.state.lock().unwrap();
+                    state.open = true;
+                    state.addon = Some(id.clone());
+                    state.target = None;
+                    state.target_id = id;
+                    if opened { state.screen_open = true; }
+                }
             }
         }
         if let Some((item, count)) = self.give.lock().unwrap().take() {
@@ -1863,8 +2219,15 @@ impl Hooks for Jei {
     }
 
     /// The server sent new recipes: the index is stale.
-    fn recipes_received(&self, _: &mut dyn ClientHost, _: &mut RecipesReceivedEvent<'_>) {
+    fn recipes_received(&self, host: &mut dyn ClientHost, _: &mut RecipesReceivedEvent<'_>) {
+        server_recipes::refresh_from_host(host);
+        addons::register_host_categories(host);
+        addons::load_files(host);
         self.state.lock().unwrap().reset_index();
+    }
+
+    fn mod_event(&self, _host: &dyn ClientHost, event: &mut mod_api::ModEventEvent<'_>) {
+        addons::on_mod_event(event.name, event.payload);
     }
 
     /// A mod declared the categories of its own recipe types: ask for those
@@ -1969,7 +2332,7 @@ impl Hooks for Jei {
                     return Flow::Continue;
                 }
                 // A long press is the right click, whose page shows uses.
-                self.click_at(host, at, u8::from(long), false);
+                self.click_at(host, at, u8::from(long), false, false);
                 Flow::Continue
             }
             _ => {
@@ -2021,14 +2384,12 @@ impl Hooks for Jei {
                     if editing {
                         // The edit mode hides an item from the panel.
                         self.state.lock().unwrap().pending.push(Pending::Hidden(id));
-                    } else if cheat {
-                        // JEI's cheat mode: a right click deletes every stack of
-                        // the item from the open menu.
-                        self.state.lock().unwrap().pending.push(Pending::Delete(id));
                     }
                 } else if cheat {
-                    // JEI's cheat mode: a left click takes one from the panel.
-                    self.give.lock().unwrap().replace((stack.item(), 1));
+                    // Upstream JEI cheat mode: left click a full stack,
+                    // right click a single item.
+                    let count = if *right { 1 } else { 64 };
+                    self.give.lock().unwrap().replace((stack.item(), count));
                 } else {
                     self.state
                         .lock()
@@ -2046,18 +2407,14 @@ impl Hooks for Jei {
                 let ghost = Self::mapping_key(host, "ghost_fill", "key.keyboard.g");
                 match key.as_str() {
                     k if k == recipes => {
-                        self.state
-                            .lock()
-                            .unwrap()
-                            .pending
-                            .push(Pending::Show(stack, Mode::Recipes));
+                        let mut state = self.state.lock().unwrap();
+                        state.pending.push(Pending::OpenScreen);
+                        state.pending.push(Pending::Show(stack, Mode::Recipes));
                     }
                     k if k == uses => {
-                        self.state
-                            .lock()
-                            .unwrap()
-                            .pending
-                            .push(Pending::Show(stack, Mode::Uses));
+                        let mut state = self.state.lock().unwrap();
+                        state.pending.push(Pending::OpenScreen);
+                        state.pending.push(Pending::Show(stack, Mode::Uses));
                     }
                     k if k == ghost && Self::setting_bool(host, CHEAT, false) => {
                         // Cheat mode's ghost fill: spread the hovered item
@@ -2120,16 +2477,29 @@ impl Hooks for Jei {
     /// The page over the open screen, the bookmark column beside it and, on a
     /// creative screen or a touch screen, the mod's own item panel.
     fn screen_render_post(&self, host: &dyn ClientHost, event: &mut ScreenRenderPostEvent<'_>) {
+        config_gui::render(host, event);
+        let native = host.mod_screen() == Some(config_gui::SCREEN_ID);
+        if native && config_gui::is_active() {
+            return;
+        }
         let mut state = self.state.lock().unwrap();
-        let window = event.screen.rect;
+        let size = event.draw.size();
+        let window = if native {
+            [size[0] * 0.12, size[1] * 0.08, size[0] * 0.76, size[1] * 0.84]
+        } else {
+            event.screen.rect
+        };
         let mouse = event.screen.mouse;
-        state.gui = event.draw.size();
-        state.screen_rect = event.screen.rect;
-        state.screen_id = event.screen.id;
+        state.gui = size;
+        state.screen_rect = window;
+        state.screen_id = if native { "mod" } else { event.screen.id };
         state.creative_screen = event.screen.id == "creative";
         state.crafting_grid = event.screen.menu == Some("minecraft:crafting");
         state.screen_open = true;
         state.scale = Self::setting_f64(host, GUI_SCALE, 1.0) as f32;
+        if state.overlay_hidden && !native {
+            return;
+        }
         state.block_screen = host.screen_pos().is_some();
 
         let palette_shown = ui::palette_shown(event.screen.id, self.touch.load(Ordering::Relaxed));
@@ -2155,6 +2525,7 @@ impl Hooks for Jei {
                 Self::setting_bool(host, HIGHLIGHT, true),
                 &completion_candidates(&state.search),
                 &i18n::text(host, "jei.gui.search_hint", "Search items"),
+                &self.virtuals.lock().unwrap(),
             );
         } else if Self::setting_bool(host, HIGHLIGHT, true)
             && let Some(rect) = host.panel_search_rect()
@@ -2189,12 +2560,38 @@ impl Hooks for Jei {
             if let Some(palette) = &palette
                 && Self::setting_bool(host, TOOLTIPS, true)
                 && let Some(cell) = ui::palette_at(palette, mouse)
-                && let Some(stack) = indices.get(cell).and_then(|index| items.get(*index))
+                && let Some(index) = indices.get(cell)
             {
-                let name = host.hover_name(stack);
-                ui::tooltip(&mut *event.draw, &name, mouse);
+                if let Some(stack) = items.get(*index) {
+                    Self::draw_stack_tooltip(host, &mut *event.draw, stack, mouse);
+                } else if let Some(v) = self.virtuals.lock().unwrap().get(*index - items.len()) {
+                    ui::tooltip(&mut *event.draw, &v.title, mouse);
+                }
             }
             return;
+        }
+        if let Some(addon_id) = state.addon.clone()
+            && let Some(virtual_item) = self.virtuals.lock().unwrap().iter().find(|v| v.entry_id == addon_id).cloned()
+        {
+            state.open = true;
+            state.target = None;
+            state.target_id = addon_id;
+            state.tabs = vec![(virtual_item.category.clone(), 1)];
+            state.current = vec![Entry {
+                id: virtual_item.entry_id.clone(),
+                cells: Cells::One,
+                slots: vec![virtual_item.icon.clone()],
+                fluids: vec![],
+                variants: vec![],
+                inputs: vec![],
+                output: None,
+                output_id: String::new(),
+                time: None,
+                info: virtual_item.info.clone(),
+                title: virtual_item.title.clone(),
+            }];
+            state.tab = 0;
+            state.page = 0;
         }
         let entry = state.displayed(Self::setting_bool(host, CYCLING, true));
         let cells = entry.as_ref().map_or(Cells::Grid, |entry| entry.cells);
@@ -2214,10 +2611,9 @@ impl Hooks for Jei {
             .iter()
             .map(|(kind, _)| tab_stack(&state, kind))
             .collect();
-        let title = state
-            .target
-            .as_ref()
-            .map(|stack| host.hover_name(stack))
+        let title = state.addon.as_ref()
+            .and_then(|id| self.virtuals.lock().unwrap().iter().find(|v| &v.entry_id == id).map(|v| v.title.clone()))
+            .or_else(|| state.target.as_ref().map(|stack| host.hover_name(stack)))
             .unwrap_or_default();
         let mode_label = match state.mode {
             Mode::Recipes => i18n::text(host, "jei.gui.recipes", "Recipes"),
@@ -2268,6 +2664,7 @@ impl Hooks for Jei {
             state.creative,
             catalyst.as_ref(),
             variant,
+            entry.as_ref().map_or(&[][..], |e| e.info.as_slice()),
         );
         // JEI's fuel and compostable info on the title line: how long this item
         // burns in a furnace, and its chance to raise a composter.
@@ -2335,8 +2732,7 @@ impl Hooks for Jei {
             && let Some(cell) = ui::palette_at(palette, mouse)
             && let Some(stack) = indices.get(cell).and_then(|index| items.get(*index))
         {
-            let name = host.hover_name(stack);
-            ui::tooltip(&mut *event.draw, &name, mouse);
+            Self::draw_stack_tooltip(host, &mut *event.draw, stack, mouse);
         }
         if Self::setting_bool(host, TOOLTIPS, true)
             && let Some(entry) = &entry
@@ -2395,6 +2791,12 @@ impl Hooks for Jei {
         host: &dyn ClientHost,
         event: &mut ScreenMouseButtonPressedPreEvent<'_>,
     ) -> Flow {
+        if config_gui::mouse(host, event) == Flow::Cancel {
+            return Flow::Cancel;
+        }
+        if host.mod_screen() == Some(config_gui::SCREEN_ID) {
+            return Flow::Cancel;
+        }
         // A touch's tap comes back to the screen as a synthetic mouse press;
         // the touch hook already answered it.
         let mut state = self.state.lock().unwrap();
@@ -2408,6 +2810,7 @@ impl Hooks for Jei {
             event.screen.mouse,
             event.button as u8,
             shift(event.modifiers),
+            event.modifiers & 2 != 0,
         )
     }
 
@@ -2418,6 +2821,9 @@ impl Hooks for Jei {
         host: &dyn ClientHost,
         event: &mut ScreenMouseScrolledPreEvent<'_>,
     ) -> Flow {
+        if host.mod_screen() == Some(config_gui::SCREEN_ID) && config_gui::is_active() {
+            return Flow::Cancel;
+        }
         let mut state = self.state.lock().unwrap();
         let mouse = event.screen.mouse;
         if ui::palette_shown(state.screen_id, self.touch.load(Ordering::Relaxed)) {
@@ -2494,9 +2900,12 @@ impl Hooks for Jei {
     /// arrows page and Backspace walks the lookup back.
     fn screen_key_pressed_pre(
         &self,
-        _host: &dyn ClientHost,
+        host: &dyn ClientHost,
         event: &mut ScreenKeyPressedPreEvent<'_>,
     ) -> Flow {
+        if config_gui::key(host, event) == Flow::Cancel {
+            return Flow::Cancel;
+        }
         let mut state = self.state.lock().unwrap();
         if ui::palette_shown(state.screen_id, self.touch.load(Ordering::Relaxed))
             && state.search_focus
@@ -2530,6 +2939,36 @@ impl Hooks for Jei {
         }
         if !state.open {
             return Flow::Continue;
+        }
+        if host.mod_screen() == Some(config_gui::SCREEN_ID) && !config_gui::is_active()
+            && event.key == "key.keyboard.escape"
+        {
+            state.pending.push(Pending::CloseScreen);
+            return Flow::Cancel;
+        }
+        let ctrl = event.modifiers & 2 != 0;
+        let bookmark = Self::mapping_key(host, "bookmark", "key.keyboard.a");
+        let toggle_overlay = Self::mapping_key(host, "toggle_overlay", "key.keyboard.o");
+        let focus_search = Self::mapping_key(host, "focus_search", "key.keyboard.f");
+        let edit_mode = Self::mapping_key(host, "edit_mode", "key.keyboard.e");
+        if ctrl && event.key == toggle_overlay {
+            state.overlay_hidden = !state.overlay_hidden;
+            return Flow::Cancel;
+        }
+        if ctrl && event.key == focus_search {
+            state.search_focus = true;
+            return Flow::Cancel;
+        }
+        if ctrl && event.key == edit_mode {
+            state.editing = !state.editing;
+            state.pending.push(Pending::Save);
+            return Flow::Cancel;
+        }
+        if !ctrl && event.key == bookmark && !state.target_id.is_empty() {
+            let id = state.target_id.clone();
+            state.toggle_bookmark(&id);
+            state.pending.push(Pending::Save);
+            return Flow::Cancel;
         }
         match event.key {
             "key.keyboard.escape" => {
@@ -2565,9 +3004,12 @@ impl Hooks for Jei {
     /// commit; the character hook can, and also gives the ASCII ones.
     fn screen_char_typed_pre(
         &self,
-        _host: &dyn ClientHost,
+        host: &dyn ClientHost,
         event: &mut ScreenCharTypedPreEvent<'_>,
     ) -> Flow {
+        if host.mod_screen() == Some(config_gui::SCREEN_ID) && config_gui::is_active() {
+            return Flow::Cancel;
+        }
         let mut state = self.state.lock().unwrap();
         if ui::palette_shown(state.screen_id, self.touch.load(Ordering::Relaxed))
             && state.search_focus
@@ -2583,11 +3025,18 @@ impl Hooks for Jei {
     /// with it, so nothing invisible answers a touch in the world afterwards.
     fn screen_mouse_dragged_pre(
         &self,
-        _host: &dyn ClientHost,
+        host: &dyn ClientHost,
         event: &mut ScreenMouseDraggedPreEvent,
     ) -> Flow {
         let mut state = self.state.lock().unwrap();
         if !state.dragging {
+            if Self::setting_bool(host, CHEAT, false)
+                && let Some(menu) = host.screen_menu()
+                && let Some(slot) = menu.hovered_slot(host)
+                && let Some(Some(stack)) = menu.slot(host, slot)
+            {
+                state.drag_item = Some(stack.item().id(host).to_owned());
+            }
             return Flow::Continue;
         }
         state.offset[0] += event.delta[0];
@@ -2605,12 +3054,46 @@ impl Hooks for Jei {
             let mut state = self.state.lock().unwrap();
             std::mem::take(&mut state.dragging)
         };
+        let dragged_item = self.state.lock().unwrap().drag_item.take();
         if !was_dragging {
+            if let Some(id) = dragged_item
+                && Self::setting_bool(host, CHEAT, false)
+            {
+                let inside = self.state.lock().unwrap().screen_rect;
+                if ui::contains(inside, event.screen.mouse) {
+                    self.state.lock().unwrap().pending.push(Pending::Delete(id));
+                    return Flow::Cancel;
+                }
+            }
             return Flow::Continue;
         }
         self.save(host);
         event.cancelled = true;
         Flow::Cancel
+    }
+
+    fn register_client_commands(
+        &self,
+        _host: &mut dyn ClientHost,
+        event: &mut RegisterClientCommandsEvent<'_>,
+    ) {
+        event.commands.push(Command::new("jei <mode:word>"));
+        event.commands.push(Command::new("jei set <key:word> <value:word>"));
+        event.commands.push(Command::new("jei recipe <id:word>"));
+        event.commands.push(Command::new("jei addons"));
+    }
+
+    fn command(&self, host: &mut dyn ClientHost, event: &mut CommandEvent<'_>) -> Flow {
+        if self.run_command(host, event.command) {
+            event.cancelled = true;
+            return Flow::Cancel;
+        }
+        Flow::Continue
+    }
+
+    fn client_packet_body(&self, host: &mut dyn ClientHost, event: &mut ClientPacketBodyEvent<'_>) {
+        server_recipes::on_packet_body(host, event);
+        addons::on_packet_body(host, event);
     }
 
     fn screen_closing(&self, _: &dyn ClientHost, _: &mut ScreenClosingEvent<'_>) {

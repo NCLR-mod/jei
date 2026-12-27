@@ -287,7 +287,10 @@ pub fn entries(host: &dyn ClientHost, lookup: &Lookup) -> Vec<Entry> {
             output_id: brew.output.item.to_owned(),
             output: Some(output),
             time: Some(TIME),
-        });
+        
+            info: Vec::new(),
+            title: String::new(),
+});
     }
     entries
 }

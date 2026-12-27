@@ -1,7 +1,7 @@
 id = "jei"
 name = "JEI 物品管理器"
-version = "0.8.4"
-description = "JEI-style item manager for Horizon: every item in a panel beside the container screens, with search, recipes and uses, a recipe page of its own and creative give. Shows vanilla and mod recipe types, including Farmer's Delight's cooking pot and cutting board when the game exposes them, and picks up kinds other mods declare or that jei-recipe-kinds.txt names. Draws its own panel in creative mode and after the first touch, so a creative screen and a finger can browse recipes too."
+version = "0.8.8"
+description = "JEI 0.8.8: sidebar tooltips use the engine ItemResource tooltip pipeline so AppleSkin and other mod callbacks appear in JEI panels;  cross-mod category registration (jei:* mod_event), declarative categories/resources/advancements from config and resource packs, JER ore/drop/enchantment pages and JEA update_advancements search with criteria and unlock status.  native mod-screen recipe window, engine transfer_recipe_id and recipes_received enumeration, full recipe transfer (furnace/stonecutter/smithing/brewing/machines, Shift batches), dedicated config & keybind GUI, A/Ctrl+O/Ctrl+F/Ctrl+Click shortcuts, cheat stack/single/drag-delete, raw update_recipes server enumeration, /jei commands and bookmarks.ini compatibility. JEI-style item manager for Horizon: every item in a panel beside the container screens, with search, recipes and uses, a recipe page of its own and creative give. Shows vanilla and mod recipe types, including Farmer's Delight's cooking pot and cutting board when the game exposes them, and picks up kinds other mods declare or that jei-recipe-kinds.txt names. Draws its own panel in creative mode and after the first touch, so a creative screen and a finger can browse recipes too."
 authors = ["JEI port for Horizon"]
 license = "MIT"
 credits = "Original Just Enough Items by mezz; ported to Horizon."
@@ -12,5 +12,5 @@ capabilities = ["registries"]
 wasm_memory_mib = 256
 
 [wasm]
-sha512 = "8a457bf2077dec768e2c7d87397c485c5f9edbfb23442eebf8f1ce81a7c80291b54274b7a9d5ea2fc28fde6804fbd679aa0452b1477fe4fe791571fee988afa5"
+sha512 = "ff0669e93463210dd1eff5bb36ecb8cda362895635b88fc6d11b16e122fdd356115e0264aae12e66b6de701e95bfb3057fb6ea29812114649c9968cea67d6592"
 toolchain = "1.99.1 58cf8f9c35b355199727627d07ae34a4e2846d67"

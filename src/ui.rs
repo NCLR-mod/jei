@@ -416,6 +416,7 @@ pub fn draw(
     creative: bool,
     catalyst: Option<&ItemStack>,
     variant: Option<&str>,
+    info: &[String],
 ) {
     let frame = layout.frame;
     let s = layout.scale;
@@ -573,6 +574,23 @@ pub fn draw(
         );
     }
 
+    // Addon info pages (JER ore ranges / drops, JEA advancement criteria,
+    // custom categories registered by other mods): draw their text lines in
+    // place of the crafting arrow and result slot, and hide the "+" button.
+    if !info.is_empty() {
+        let x = frame[0] + 8.0 * s;
+        let mut y = frame[1] + 26.0 * s;
+        let line_h = 10.0 * s;
+        for (index, line) in info.iter().take(10).enumerate() {
+            let mut text = line.as_str();
+            while draw.text_width(text) > frame[2] - 16.0 * s && text.len() > 8 {
+                text = &text[..text.len() - 1];
+            }
+            draw.text(text, [x, y], if index == 0 { TEXT } else { MUTED }, false);
+            y += line_h;
+        }
+    }
+
     // The buttons: history and the bookmark star above, pages and actions below.
     glyph(
         draw,
@@ -599,7 +617,7 @@ pub fn draw(
     button(draw, layout.next, ">", contains(layout.next, mouse), true);
     // The engine can only place a recipe it has; a compatibility entry has no
     // id it knows, so its page shows no "+".
-    if entry.is_none_or(|entry| !entry.id.starts_with("jei-compat:")) {
+    if entry.is_none_or(|entry| entry.info.is_empty() && !entry.id.starts_with("jei-compat:")) {
         button(
             draw,
             layout.plus,
@@ -820,6 +838,7 @@ pub fn draw_palette(
     highlight: bool,
     completions: &[String],
     search_hint: &str,
+    virtuals: &[crate::addons::VirtualItem],
 ) {
     // The page row: JEI's square buttons, its arrow icons and its page counter.
     let hovered = [contains(palette.prev, mouse), contains(palette.next, mouse)];
@@ -873,10 +892,16 @@ pub fn draw_palette(
 
     // The items: no slot background, the whole slot lit under the pointer.
     for (rect, cell) in &palette.cells {
-        if let Some(index) = indices.get(*cell)
-            && let Some(stack) = items.get(*index)
-        {
-            let _ = draw.item_stack(stack, [rect[0] + 1.0, rect[1] + 1.0], 16.0);
+        if let Some(index) = indices.get(*cell) {
+            if let Some(stack) = items.get(*index) {
+                let _ = draw.item_stack(stack, [rect[0] + 1.0, rect[1] + 1.0], 16.0);
+            } else if let Some(virtual_item) = virtuals.get(*index - items.len()) {
+                if let Some(stack) = &virtual_item.icon {
+                    let _ = draw.item_stack(stack, [rect[0] + 1.0, rect[1] + 1.0], 16.0);
+                }
+                // A small corner mark distinguishes addon pages from items.
+                draw.fill([rect[0] + rect[2] - 4.0, rect[1] + rect[3] - 4.0, 3.0, 3.0], 0xFF66DDFF);
+            }
         }
         if contains(*rect, mouse) {
             draw.fill(*rect, 0x80FFFFFF);

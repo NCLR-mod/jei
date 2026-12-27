@@ -81,6 +81,11 @@ pub struct Entry {
     pub output_id: String,
     /// Ticks a cooking recipe takes.
     pub time: Option<u32>,
+    /// Extra info lines for addon-supplied pages (JER ores/drops, JEA
+    /// advancements, categories registered by other mods). Empty for recipes.
+    pub info: Vec<String>,
+    /// Searchable display title for addon pages, empty for recipes.
+    pub title: String,
 }
 
 /// Item ids of the current registry, resolved to keys once per load.
@@ -103,6 +108,10 @@ impl Lookup {
 
     pub fn insert(&mut self, id: String, key: ItemKey) {
         self.map.insert(id, key);
+    }
+
+    pub fn ids(&self) -> impl Iterator<Item = &String> {
+        self.map.keys()
     }
 
     pub fn key(&self, id: &str) -> Option<ItemKey> {
@@ -315,6 +324,8 @@ pub fn one(host: &dyn ClientHost, lookup: &Lookup, recipe: &Recipe, kind: &str) 
         output,
         output_id,
         time: parts.time,
+        info: Vec::new(),
+        title: String::new(),
     })
 }
 
